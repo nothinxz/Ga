@@ -1,0 +1,297 @@
+// ============================================================================
+// Strategy nomi   : Boom 500 Spike Predictor & Reversal
+// Tavsif           : Deriv Boom 500 Index uchun spike buildup (ehtimollik)
+//                     aniqlash + spike oldidan Buy, spike'dan keyin Fade/Sell
+//                     signallari beruvchi to'liq backtestable strategiya.
+// Muallif eslatmasi: Bu skript RSI, Stochastic, EMA cross, ATR volatility,
+//                     volume spike va price-action (wick/engulfing) larni
+//                     birlashtirib, YUQORI ISHONCH darajasidagi signallarni
+//                     filtrlashga harakat qiladi. LEKIN: sun'iy indekslardagi
+//                     spike'lar tasodifiy generatorga asoslangani uchun,
+//                     "80-90% win rate" yoki "aniq bashorat" KAFOLAT emas —
+//                     bu faqat ehtimollik/filtr tizimi. Har doim demo hisobda
+//                     sinab ko'ring va risklarni o'zingiz nazorat qiling.
+// ============================================================================
+
+//@version=5
+strategy("Boom 500 Spike Predictor & Reversal", shorttitle="B500-SpikePR",
+     overlay=true, initial_capital=10, currency=currency.USD,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=1,
+     pyramiding=1, commission_type=strategy.commission.percent, commission_value=0.02,
+     slippage=2, calc_on_every_tick=true, max_bars_back=500)
+
+// ============================================================================
+// 1) INPUTLAR (barchasi sozlanuvchan)
+// ============================================================================
+
+// --- EMA Cross ---
+grpEMA = "EMA Cross"
+emaFastLen = input.int(9, "EMA Fast Length", group=grpEMA)
+emaSlowLen = input.int(21, "EMA Slow Length", group=grpEMA)
+
+// --- RSI & Stochastic ---
+grpOsc = "RSI / Stochastic"
+rsiLen    = input.int(14, "RSI Length", group=grpOsc)
+rsiOB     = input.int(70, "RSI Overbought", group=grpOsc)
+rsiOS     = input.int(30, "RSI Oversold", group=grpOsc)
+stochKLen = input.int(14, "Stoch %K Length", group=grpOsc)
+stochDLen = input.int(3,  "Stoch %D Smoothing", group=grpOsc)
+stochSmK  = input.int(3,  "Stoch %K Smoothing", group=grpOsc)
+
+// --- ATR / Volatility ---
+grpATR = "Volatility (ATR)"
+atrLen             = input.int(14, "ATR Length", group=grpATR)
+atrSpikeConfirmMult = input.float(3.0, "ATR ko'paytiruvchi - SPIKE tasdiqlangan", minval=1.0, step=0.1, group=grpATR)
+atrBuildupMult      = input.float(1.3, "ATR ko'paytiruvchi - Buildup (siqilish) chegarasi", minval=0.5, step=0.1, group=grpATR)
+
+// --- Volume (tick volume) ---
+grpVol = "Volume / Tick Activity"
+volLen      = input.int(20, "Volume MA Length", group=grpVol)
+volSpikeMult = input.float(1.8, "Volume Spike ko'paytiruvchi", minval=1.0, step=0.1, group=grpVol)
+
+// --- Spike buildup detection ---
+grpSpike = "Spike Buildup Detection"
+buildupLookback   = input.int(6, "Buildup Lookback (bar)", minval=3, group=grpSpike)
+compressionRatio  = input.float(0.6, "Compression nisbati (range/ATR)", minval=0.1, step=0.05, group=grpSpike,
+     tooltip="Oxirgi barlar range'i shu nisbatdan kichik bo'lsa - 'siqilish' deb hisoblanadi")
+minBuildupScore   = input.int(3, "Minimal Buildup Score (Buy uchun)", minval=1, maxval=6, group=grpSpike)
+
+// --- Risk Management ---
+grpRisk = "Risk Management"
+riskPerTradePct = input.float(1.0, "Trade uchun risk %", minval=0.1, maxval=5.0, step=0.1, group=grpRisk)
+slAtrMult   = input.float(1.5, "Stop-Loss ATR ko'paytiruvchi", minval=0.5, step=0.1, group=grpRisk)
+tpRR        = input.float(2.5, "Take-Profit (Risk:Reward)", minval=1.0, step=0.1, group=grpRisk)
+useTrailing = input.bool(true, "Spike-Fade uchun Trailing Stop ishlatilsinmi", group=grpRisk)
+trailAtrMult = input.float(1.0, "Trailing Stop ATR ko'paytiruvchi", minval=0.2, step=0.1, group=grpRisk)
+
+// --- Session / Filter ---
+grpFilter = "Filterlar"
+onlyHighVol = input.bool(true, "Faqat yuqori volatility zonada savdo qilish", group=grpFilter)
+volFilterMult = input.float(0.8, "Min ATR nisbati (o'rtacha ATR ga nisbatan)", minval=0.1, step=0.1, group=grpFilter)
+
+// ============================================================================
+// 2) ASOSIY INDIKATORLAR
+// ============================================================================
+
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+emaBullCross = ta.crossover(emaFast, emaSlow)
+emaBearCross = ta.crossunder(emaFast, emaSlow)
+
+rsiVal = ta.rsi(close, rsiLen)
+rsiRising = rsiVal > rsiVal[1] and rsiVal[1] > rsiVal[2]
+
+stochK = ta.sma(ta.stoch(close, high, low, stochKLen), stochSmK)
+stochD = ta.sma(stochK, stochDLen)
+stochBullCross = ta.crossover(stochK, stochD)
+stochBearCross = ta.crossunder(stochK, stochD)
+
+atrVal = ta.atr(atrLen)
+atrAvg = ta.sma(atrVal, 50)          // uzoq muddatli o'rtacha ATR (volatility filtri uchun)
+
+volMA = ta.sma(volume, volLen)
+isVolumeSpike = volume > volMA * volSpikeMult
+
+barRange = high - low
+bodySize = math.abs(close - open)
+upperWick = high - math.max(close, open)
+lowerWick = math.min(close, open) - low
+
+// ============================================================================
+// 3) VOLATILITY FILTRI - faqat "faol" bozorda ishlash
+// ============================================================================
+
+isHighVolZone = not onlyHighVol or (atrVal > atrAvg * volFilterMult)
+
+// ============================================================================
+// 4) SPIKE BUILDUP SCORE (spike ehtimoli oshgan holatni aniqlash)
+//    Bu qism "2-3 bar oldin ogohlantirish" uchun heuristik ball tizimi.
+//    Har bir shart bajarilsa +1 ball qo'shiladi. Bu KAFOLAT emas, ehtimollik.
+// ============================================================================
+
+// 4a) Compression / siqilish: oxirgi barlar range'i kichik (energiya to'planmoqda)
+avgRangeRecent = ta.sma(barRange, buildupLookback)
+isCompressed = avgRangeRecent < atrVal * compressionRatio
+
+// 4b) RSI momentum ko'tarilmoqda, lekin hali overbought emas
+rsiBuildingUp = rsiRising and rsiVal < rsiOB and rsiVal > 40
+
+// 4c) Stochastic pastdan yuqoriga qarab harakatlanmoqda (oversold zonadan chiqmoqda)
+stochBuildingUp = stochK > stochK[1] and stochK < 80
+
+// 4d) Volume/tick faolligi asta-sekin oshmoqda (spike oldidan ko'pincha shunday bo'ladi)
+volumeIncreasing = volume > volMA and volume[1] > volMA[1]
+
+// 4e) So'nggi barlarda ketma-ket kichik bullish barlar (bosim yig'ilmoqda)
+consecutiveBullish = close > open and close[1] > open[1] and close[2] > open[2]
+
+// 4f) EMA fast > EMA slow (umumiy trend yo'nalishi ijobiy)
+emaBullish = emaFast > emaSlow
+
+// Umumiy buildup score (0 dan 6 gacha)
+buildupScore = (isCompressed ? 1 : 0) + (rsiBuildingUp ? 1 : 0) + (stochBuildingUp ? 1 : 0) +
+     (volumeIncreasing ? 1 : 0) + (consecutiveBullish ? 1 : 0) + (emaBullish ? 1 : 0)
+
+spikeWarning = buildupScore >= minBuildupScore and isHighVolZone and not (rsiVal > rsiOB)
+
+// ============================================================================
+// 5) SPIKE CONFIRMED - haqiqiy spike sodir bo'lgan payt
+// ============================================================================
+
+isBigBullCandle = close > open and bodySize > atrVal * atrSpikeConfirmMult
+closesNearHigh = (high - close) < (barRange * 0.25)
+spikeConfirmed = isBigBullCandle and closesNearHigh and (isVolumeSpike or volume > volMA * 1.3)
+
+// Spike sodir bo'lgan bar indeksini eslab qolish (fade oynasi uchun)
+var int lastSpikeBar = na
+if spikeConfirmed
+    lastSpikeBar := bar_index
+
+barsSinceSpike = na(lastSpikeBar) ? 9999 : bar_index - lastSpikeBar
+
+// ============================================================================
+// 6) POST-SPIKE REVERSAL / FADE SHARTLARI
+//    Spike'dan keyingi 1-3 bar ichida qaytish (reversal) belgilarini qidiradi:
+//    yuqori wick rejection, bearish engulfing, RSI overbought'dan tushish,
+//    Stoch bearish cross.
+// ============================================================================
+
+isWickRejection = upperWick > bodySize * 1.5 and upperWick > atrVal * 0.5
+isBearishEngulfing = close < open and open >= close[1] and close <= open[1] and bodySize > bodySize[1]
+rsiTurningDown = rsiVal < rsiVal[1] and rsiVal[1] >= rsiOB - 5
+
+fadeConfirmations = (isWickRejection ? 1 : 0) + (isBearishEngulfing ? 1 : 0) +
+     (rsiTurningDown ? 1 : 0) + (stochBearCross ? 1 : 0) + (emaBearCross ? 1 : 0)
+
+canFadeSpike = barsSinceSpike >= 1 and barsSinceSpike <= 3 and fadeConfirmations >= 2 and isHighVolZone
+
+// ============================================================================
+// 7) SIGNALLAR (Entry mantiqlari)
+// ============================================================================
+
+// --- BUY signal: spike buildup + trend + oversold emas ---
+longCondition = spikeWarning and emaBullish and stochBuildingUp and
+     strategy.position_size == 0 and barsSinceSpike > 3
+
+// --- SELL/FADE signal: spike'dan keyingi reversal ---
+shortCondition = canFadeSpike and strategy.position_size == 0
+
+// ============================================================================
+// 8) RISK / SL / TP HISOBLASH (ATR asosida)
+// ============================================================================
+
+longSL = close - atrVal * slAtrMult
+longTP = close + (close - longSL) * tpRR
+
+shortSL = close + atrVal * slAtrMult
+shortTP = close - (shortSL - close) * tpRR
+
+// ============================================================================
+// 9) STRATEGIYA ENTRY / EXIT
+// ============================================================================
+
+if longCondition
+    strategy.entry("Buy", strategy.long, comment="BUY (pre-spike)")
+    strategy.exit("Buy Exit", "Buy", stop=longSL, limit=longTP)
+
+if shortCondition
+    strategy.entry("SellFade", strategy.short, comment="SELL (fade spike)")
+    if useTrailing
+        // Trailing stop: ATR asosida, oddiy stop bilan boshlanadi
+        strategy.exit("Fade Exit", "SellFade", stop=shortSL, limit=shortTP,
+             trail_points=atrVal * trailAtrMult / syminfo.mintick,
+             trail_offset=atrVal * trailAtrMult * 0.5 / syminfo.mintick)
+    else
+        strategy.exit("Fade Exit", "SellFade", stop=shortSL, limit=shortTP)
+
+// Martingale YO'Q - qat'iy fixed % risk, pyramiding=1 (faqat 1 pozitsiya)
+
+// ============================================================================
+// 10) VIZUAL ELEMENTLAR
+// ============================================================================
+
+// EMA chiziqlari
+plot(emaFast, "EMA Fast", color=color.new(color.blue, 0), linewidth=1)
+plot(emaSlow, "EMA Slow", color=color.new(color.orange, 0), linewidth=1)
+
+// Spike Warning label ("Spike Incoming in 2-3 bars!")
+if spikeWarning and not spikeWarning[1]
+    label.new(bar_index, high + atrVal, "⚠ Spike Incoming in 2-3 bars!",
+         style=label.style_label_down, color=color.new(color.yellow, 10),
+         textcolor=color.black, size=size.small)
+
+// Spike Confirmed belgisi
+if spikeConfirmed
+    label.new(bar_index, high + atrVal * 1.5, "🚀 SPIKE!",
+         style=label.style_label_down, color=color.new(color.red, 10),
+         textcolor=color.white, size=size.small)
+
+// Buy signal arrow
+plotshape(longCondition, title="Buy Arrow", location=location.belowbar,
+     style=shape.triangleup, color=color.new(color.green, 0), size=size.small)
+
+// Sell/Fade signal arrow
+plotshape(shortCondition, title="Sell Fade Arrow", location=location.abovebar,
+     style=shape.triangledown, color=color.new(color.red, 0), size=size.small)
+
+// Background color - trend holatiga qarab
+bgColor = spikeWarning ? color.new(color.yellow, 85) :
+     canFadeSpike ? color.new(color.red, 90) :
+     emaBullish ? color.new(color.green, 92) : color.new(color.gray, 95)
+bgcolor(bgColor, title="Trend/Spike Background")
+
+// ============================================================================
+// 11) ALERTLAR
+// ============================================================================
+
+alertcondition(spikeWarning and not spikeWarning[1], title="Spike Warning!",
+     message="⚠ Boom 500: Spike Warning! Potensial upward spike 2-3 bar ichida kutilmoqda.")
+
+alertcondition(longCondition, title="Buy Signal",
+     message="🟢 Boom 500: BUY Signal - spike oldidan kirish.")
+
+alertcondition(shortCondition, title="Sell After Spike",
+     message="🔴 Boom 500: SELL (Fade) Signal - spike'dan keyin reversal/retracement.")
+
+// ============================================================================
+// 12) INFO PANEL (jadval - joriy holatni ko'rish uchun)
+// ============================================================================
+
+var table infoTable = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 70), border_width=1)
+if barstate.islast
+    table.cell(infoTable, 0, 0, "Buildup Score", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 0, str.tostring(buildupScore) + "/6", text_color=color.yellow, text_size=size.small)
+    table.cell(infoTable, 0, 1, "RSI", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 1, str.tostring(math.round(rsiVal, 1)), text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 0, 2, "ATR", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 2, str.tostring(math.round(atrVal, 4)), text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 0, 3, "Bars Since Spike", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 3, str.tostring(barsSinceSpike), text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 0, 4, "High Vol Zone", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 4, isHighVolZone ? "HA" : "YO'Q", text_color=isHighVolZone ? color.green : color.red, text_size=size.small)
+    table.cell(infoTable, 0, 5, "Position", text_color=color.white, text_size=size.small)
+    table.cell(infoTable, 1, 5, strategy.position_size > 0 ? "LONG" : strategy.position_size < 0 ? "SHORT" : "FLAT",
+         text_color=color.aqua, text_size=size.small)
+
+// ============================================================================
+// FOYDALANISH BO'YICHA QISQA IZOH
+// ----------------------------------------------------------------------------
+// 1. Ushbu skriptni TradingView'da Boom 500 Index grafigiga qo'shing
+//    (Pine Editor > New > kodni joylashtiring > Add to Chart).
+// 2. Tavsiya etilgan timeframe: M1 yoki M5.
+// 3. Strategy Tester (Strategy Tester tab) orqali backtest natijalarini
+//    ko'ring: Net Profit, Win Rate, Max Drawdown, Profit Factor.
+// 4. "Spike Incoming in 2-3 bars!" labeli faqat EHTIMOLLIK signalidir -
+//    bu 100% aniq bashorat emas, chunki Boom 500 spike generatori
+//    tasodifiy (pseudo-random) mexanizmga asoslangan.
+// 5. Kichik balans ($10) uchun: riskPerTradePct=1.0, slAtrMult va tpRR
+//    parametrlarini avval DEMO hisobda sinab ko'ring.
+// 6. Real signal olish uchun: grafikda "Create Alert" > Condition sifatida
+//    "Spike Warning!", "Buy Signal" yoki "Sell After Spike" ni tanlang.
+// 7. Position size avtomatik emas - strategy.entry qty ni o'zingiz
+//    default_qty_value orqali yoki broker lot hisob-kitobingizga moslang.
+// 8. ESLATMA: Hech qanday indikator 80-90%+ win rate'ni KAFOLATLAY olmaydi,
+//    ayniqsa tasodifiy generatorli sun'iy indekslarda. Bu skript signal
+//    sifatini oshirish uchun ko'p qavatli filtr ishlatadi, lekin risk
+//    boshqaruvi (kichik risk %, tight SL) baribir shart.
+// ============================================================================
